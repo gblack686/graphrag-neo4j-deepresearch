@@ -5,6 +5,10 @@ on:
     branches:
       - main
 
+permissions:
+  contents: read
+  pull-requests: read
+
 jobs:
   cla-check:
     if: github.event.pull_request.user.login != 'renovate[bot]'
@@ -12,21 +16,105 @@ jobs:
     runs-on: ubuntu-latest
 
     steps:
-      - uses: actions/checkout@b4ffde65f46336ab88eb53be808477a3936bae11 # v4
+      - name: Checkout CLA database as data only
+        uses: actions/checkout@b4ffde65f46336ab88eb53be808477a3936bae11 # v4
         with:
           repository: neo-technology/whitelist-check
           token: ${{ secrets.CLA_CHECK_TOKEN }}
+          path: whitelist-check-data
+          persist-credentials: false
+
       - uses: actions/setup-python@82c7e631bb3cdc910f68e0081d67478d79c6982d # v5
         with:
           python-version: 3
-      - name: Install dependencies
-        run: |
-          python -m pip install --upgrade pip
-          if [ -f requirements.txt ]; then pip install -r requirements.txt; fi
-      - run: |
-          owner=$(echo "$GITHUB_REPOSITORY" | cut -d/ -f1)
-          repository=$(echo "$GITHUB_REPOSITORY" | cut -d/ -f2)
 
-          ./bin/examine-pull-request "$owner" "$repository" "${{ secrets.CLA_CHECK_TOKEN }}" "$PULL_REQUEST_NUMBER" cla-database.csv
+      - name: Verify CLA without executing checked-out code
         env:
-          PULL_REQUEST_NUMBER: ${{ github.event.number }}
+          GITHUB_TOKEN: ${{ secrets.CLA_CHECK_TOKEN }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          PR_AUTHOR: ${{ github.event.pull_request.user.login }}
+          REPOSITORY: ${{ github.repository }}
+          CLA_DATABASE: whitelist-check-data/cla-database.csv
+        run: |
+          python - <<'PY'
+          import csv
+          import json
+          import os
+          import re
+          import sys
+          import urllib.error
+          import urllib.request
+
+          token = os.environ["GITHUB_TOKEN"]
+          repository = os.environ["REPOSITORY"]
+          pr_number = os.environ["PR_NUMBER"]
+          pr_author = os.environ["PR_AUTHOR"].lower()
+          database_path = os.environ["CLA_DATABASE"]
+
+          if not os.path.isfile(database_path):
+              raise SystemExit(f"CLA database not found at {database_path}")
+
+          def norm(value):
+              return (value or "").strip().lower()
+
+          def api(path):
+              request = urllib.request.Request(
+                  f"https://api.github.com/repos/{repository}{path}",
+                  headers={
+                      "Accept": "application/vnd.github+json",
+                      "Authorization": f"Bearer {token}",
+                      "X-GitHub-Api-Version": "2022-11-28",
+                  },
+              )
+              try:
+                  with urllib.request.urlopen(request, timeout=30) as response:
+                      return json.load(response)
+              except urllib.error.HTTPError as error:
+                  body = error.read().decode("utf-8", "replace")
+                  raise SystemExit(f"GitHub API request failed: {error.code} {body}")
+
+          trusted = set()
+          with open(database_path, newline="", encoding="utf-8-sig") as handle:
+              reader = csv.DictReader(handle)
+              if not reader.fieldnames:
+                  raise SystemExit("CLA database is empty or missing a header row")
+              for row in reader:
+                  for key, value in row.items():
+                      field = norm(key)
+                      item = norm(value)
+                      if not item:
+                          continue
+                      if field in {"github", "github_login", "github username", "login", "username", "user"}:
+                          trusted.add(item.lstrip("@"))
+                      elif field in {"email", "e-mail", "mail", "author_email", "commit_email"}:
+                          trusted.add(item)
+                      elif "email" in field or "github" in field or "login" in field or "username" in field:
+                          trusted.add(item.lstrip("@"))
+
+          if not trusted:
+              raise SystemExit("CLA database parsed successfully but produced no trusted identifiers")
+
+          identifiers = {pr_author}
+          commits = api(f"/pulls/{pr_number}/commits?per_page=100")
+          for commit in commits:
+              author = commit.get("author") or {}
+              if author.get("login"):
+                  identifiers.add(norm(author["login"]))
+              commit_author = (commit.get("commit") or {}).get("author") or {}
+              if commit_author.get("email"):
+                  identifiers.add(norm(commit_author["email"]))
+              if commit_author.get("name"):
+                  identifiers.add(norm(commit_author["name"]))
+
+          matched = sorted(identifier for identifier in identifiers if identifier in trusted)
+          if not matched:
+              safe_identifiers = sorted(
+                  identifier for identifier in identifiers if "@" not in identifier and not re.search(r"[0-9a-f]{20,}", identifier)
+              )
+              raise SystemExit(
+                  "CLA check failed: no PR author or commit author matched the CLA database. "
+                  f"Non-sensitive GitHub identifiers checked: {safe_identifiers}"
+              )
+
+          print("CLA check passed for trusted contributor identifier(s): " + ", ".join(matched[:5]))
+          PY
